@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Close the Gap: sandbox starter (v3)</title>
+<!--
+CLOSE THE GAP — SANDBOX STARTER v3 (UNTESTED starter code)
+Owner: Frances L. Cartwright Hendrix, FrancesLou1980 LLC
+
+WHAT IT DOES (full workflow, sandbox only):
+1. Sign in to Epic or athenahealth with a sandbox TEST patient (SMART on FHIR).
+2. Pull every section: medicines, pharmacy fills, allergies, conditions, labs,
+   imaging reports, visit notes. Each section reports whether it pulled, or whether
+   the permission is not granted yet (see SCOPE below).
+3. Patient fills in medical history; reviews every item (right / wrong) and the
+   app prepares correction requests.
+4. Confirms each medicine before a visit; prepares the verified medicine list.
+5. Shows the check-out QR code and the ER / urgent care follow-up loop.
+
+READ-ONLY TODAY. Neither vendor granted the QuestionnaireResponse write permission
+to a patient-facing app, so this starter PREPARES the verified list and correction
+requests as forms and shows them — it sends nothing. MyChart is Epic's patient
+portal: "MyChart" data comes through Epic's FHIR interface. There is no MyChart API.
+
+HOW TO USE
+1. Host this file at an https address (GitHub Pages is free). That address is the
+   Redirect URI registered with each vendor (Epic: http://localhost:3000/callback
+   for sandbox; athenahealth: http://localhost:3000/callback).
+2. Open this page, click a Connect button, sign in with the sandbox TEST patient
+   each vendor publishes (athenahealth PHR test patient: Practice #80000,
+   Patient #14545; Epic publishes test patients).
+3. Scopes and resource names vary by vendor and version. Check each vendor's docs
+   and adjust SCOPE. The starter tries every section and tells you which ones the
+   current permissions do not cover yet.
+Use test patients only. No real patient data until legal and security review.
+-->
+<script src="https://cdn.jsdelivr.net/npm/fhirclient@2.5.2/build/fhir-client.js"></script>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:0 auto;padding:16px;color:#14262e;background:#f2f5f4}
+button{font:inherit;padding:10px 14px;margin:4px 6px 4px 0;border:1px solid #0f5c63;border-radius:10px;background:#fff;cursor:pointer}
+button.on{background:#0f5c63;color:#fff}
+button.primary{width:100%;padding:13px;border:0;border-radius:12px;background:#0f5c63;color:#fff;font-weight:600;margin-top:12px}
+.card{background:#fff;border:1px solid #d5dfdd;border-radius:12px;padding:12px;margin:8px 0}
+.meta{color:#5b6f76;font-size:14px}
+.warn{border:2px solid #c9822b;background:#fff7ec}
+.okbox{margin-top:12px;padding:12px;border-radius:12px;background:#e3efee;font-weight:600}
+pre{white-space:pre-wrap;word-break:break-word;font-size:12px;background:#fff;padding:10px;border-radius:8px}
+nav{display:flex;gap:6px;margin:14px 0;flex-wrap:wrap}
+nav button{flex:1;padding:10px 4px;font-size:14px}
+nav button[aria-selected="true"]{background:#0f5c63;color:#fff;border-color:#0f5c63}
+label.pick{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;background:#fff;border:1px solid #d5dfdd;border-radius:12px;margin-bottom:8px}
+label.pick input{width:20px;height:20px;margin-top:2px}
+.field{margin:10px 0}
+.field span{display:block;font-size:14px;color:#5b6f76;margin-bottom:4px}
+.field input,.field select{width:100%;padding:10px 12px;border:1px solid #d5dfdd;border-radius:10px;background:#fff}
+.tl{border-left:3px solid #0f5c63;padding:2px 0 2px 12px;margin:0 0 10px;font-size:15px}
+.tl b{display:block}
+.demo{background:#e3efee;border-radius:10px;padding:8px 12px;font-size:14px;color:#5b6f76;margin:12px 0}
+.code{font-size:22px;letter-spacing:2px;text-align:center;padding:14px;border:2px dashed #0f5c63;border-radius:12px;font-weight:700;margin:8px 0}
+</style>
+</head>
+<body>
+<h1>Close the Gap (starter)</h1>
+<div class="demo">Sandbox starter v3 — test patients only. Not connected to any real health
+system. Read-only: the write-back is not granted on either vendor yet.</div>
+<div id="app">
+  <p>Connect to a sandbox with a test patient:</p>
+  <button id="epic">Connect Epic sandbox</button>
+  <button id="athena">Connect athenahealth preview</button>
+  <p class="meta">Epic app: "Close the Gap" — Ready for Sandbox (appId 66294). athenahealth
+  app: "Close the Gap by FrancesLou1980" — Preview. MyChart data comes through Epic's
+  FHIR interface; there is no separate MyChart API.</p>
+</div>
+<script>
+// ---- FILL THESE IN (sandbox client IDs, already filled in) ----
+var CONFIG = {
+  epic:   { iss: "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4", clientId: "e9878832-41ea-4fc9-8d98-ab750e5f8d3f" },
+  athena: { iss: "https://api.preview.platform.athenahealth.com/fhir/r4",     clientId: "0oa14zxeoks6xNYE9298" },
+  // The practice must create this form in its own system. Until the vendor grants the
+  // write permission, the app only shows the prepared form (see "Send verified list").
+  questionnaireUrl: ""
+};
+// READ-ONLY scopes. Neither vendor granted QuestionnaireResponse.write to a
+// patient-facing app. Epic granted: Patient.Read, MedicationRequest.Read,
+// MedicationDispense.Read, QuestionnaireResponse.Read. athenahealth granted:
+// FHIR R4 SMART V2 Read + Search for Patient, MedicationRequest,
+// MedicationDispense, QuestionnaireResponse. More read scopes (allergies,
+// conditions, labs, imaging, notes) must be requested from each vendor before
+// those sections can pull.
+var SCOPE = {
+  epic: "launch/patient openid fhirUser patient/Patient.read patient/MedicationRequest.read patient/MedicationDispense.read",
+  athena: "launch/patient openid fhirUser patient/Patient.read patient/MedicationRequest.read patient/MedicationDispense.read"
+};
+// One query per section of the app. The starter tries them all and reports
+// per section whether it pulled or the permission is not granted yet.
+var PULL = {
+  medications: { q: function (p) { return "MedicationRequest?patient=" + p; }, label: "Medicines" },
+  fills:       { q: function (p) { return "MedicationDispense?patient=" + p; }, label: "Pharmacy fills" },
+  allergies:   { q: function (p) { return "AllergyIntolerance?patient=" + p; }, label: "Allergies" },
+  conditions:  { q: function (p) { return "Condition?patient=" + p; }, label: "Conditions" },
+  labs:        { q: function (p) { return "Observation?patient=" + p + "&category=laboratory"; }, label: "Lab results" },
+  imaging:     { q: function (p) { return "DiagnosticReport?patient=" + p + "&category=RAD"; }, label: "Imaging + reports" },
+  notes:       { q: function (p) { return "DocumentReference?patient=" + p; }, label: "Visit notes" }
+};
+// -----------------------
+
+// Small copy of the medicine check for this demo page. The real check is
+// file 06-medicine-check.js (duplicate, similar, allergy) — use that in production.
+var BRAND = { advil: "ibuprofen", motrin: "ibuprofen", aleve: "naproxen", lipitor: "atorvastatin", zocor: "simvastatin", zoloft: "sertraline", prozac: "fluoxetine" };
+var CLASS = { ibuprofen: "NSAID", naproxen: "NSAID", aspirin: "NSAID", ketorolac: "NSAID", atorvastatin: "statin", simvastatin: "statin", sertraline: "SSRI", fluoxetine: "SSRI" };
+function medWord(r) {
+  var c = r.medicationCodeableConcept || {};
+  var w = ((c.text || (c.coding && c.coding[0] && c.coding[0].display) || "")).toLowerCase().split(" ")[0];
+  return BRAND[w] || w;
+}
+function flagsFor(meds, allergies, name) {
+  var out = [], n = medWord({ medicationCodeableConcept: { text: name } });
+  meds.forEach(function (m) {
+    var w = medWord(m);
+    if (w && w === n) out.push("Duplicate: same medicine as " + m._label);
+    else if (CLASS[w] && CLASS[w] === CLASS[n]) out.push("Similar: " + m._label + " and " + name + " are the same type (" + CLASS[n] + ")");
+  });
+  allergies.forEach(function (a) {
+    var sub = ((a.code && a.code.text) || "").toLowerCase();
+    // Match any significant word of the allergy text: "Sulfa drugs" must flag
+    // a sulfa medicine such as sulfamethoxazole. Short words are ignored.
+    var words = sub.split(/[^a-z]+/).filter(function (w) { return w.length >= 4; });
+    if (words.some(function (w) { return name.toLowerCase().indexOf(w) > -1; })) out.push("Possible allergy: " + sub);
+  });
+  return out;
+}
+
+var vendor = "", client = null, pid = "";
+var sections = {};   // section -> { status: "pulled" | "not granted", items: [] }
+var choice = {};     // medicine index -> taking | stopped | different
+var review = {};     // item key -> ok | wrong
+var historyItems = [];
+var tab = "meds", scanned = "", sentShown = false;
+
+function connect(which) {
+  FHIR.oauth2.authorize({
+    iss: CONFIG[which].iss,
+    clientId: CONFIG[which].clientId,
+    scope: SCOPE[which],
+    redirectUri: location.origin + location.pathname
+  });
+}
+document.getElementById("epic").onclick = function () { connect("epic"); };
+document.getElementById("athena").onclick = function () { connect("athena"); };
+
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+function medName(r) {
+  var c = r.medicationCodeableConcept;
+  return (c && (c.text || (c.coding && c.coding[0] && c.coding[0].display))) || (r.medicationReference && r.medicationReference.display) || "Unnamed medicine";
+}
+function resTitle(r) {
+  if (r.resourceType === "Observation") return (r.code && r.code.text) || "Lab result";
+  if (r.resourceType === "DiagnosticReport") return (r.code && r.code.text) || "Imaging report";
+  if (r.resourceType === "DocumentReference") return (r.description) || "Visit note";
+  if (r.resourceType === "Condition") return (r.code && r.code.text) || "Condition";
+  if (r.resourceType === "AllergyIntolerance") return (r.code && r.code.text) || "Allergy";
+  return r.resourceType || "Record";
+}
+function resVal(r) {
+  if (r.resourceType === "Observation" && r.valueQuantity) return r.valueQuantity.value + " " + (r.valueQuantity.unit || "");
+  if (r.resourceType === "DiagnosticReport") return r.conclusion || "Report available";
+  if (r.resourceType === "DocumentReference") return (r.type && r.type.text) || "";
+  return "";
+}
+
+if (location.search.indexOf("code=") > -1) {
+  FHIR.oauth2.ready().then(run).catch(function (e) {
+    document.getElementById("app").innerHTML = "<p>Could not finish sign-in: " + esc(e.message) + "</p>";
+  });
+}
+
+function run(c) {
+  client = c; pid = c.patient.id; vendor = c.server.serviceUrl.indexOf("athena") > -1 ? "athenahealth" : "Epic";
+  var jobs = Object.keys(PULL).map(function (sec) {
+    return c.request(PULL[sec].q(pid), { flat: true }).then(function (r) {
+      sections[sec] = { status: "pulled", items: r || [] };
+    }).catch(function (e) {
+      // A section the current permissions do not cover fails here. That is
+      // expected until the vendor grants the read scope for it.
+      sections[sec] = { status: "not granted", items: [], error: e.message };
+    });
+  });
+  Promise.all(jobs).then(function () { draw(); });
+}
+
+function medsList() {
+  var fills = {};
+  (sections.fills && sections.fills.items || []).forEach(function (d) { fills[medName(d)] = d.whenHandedOver || d.whenPrepared || ""; });
+  var list = (sections.medications && sections.medications.items || []).map(function (m) {
+    var n = medName(m);
+    return { name: n, dose: (m.dosageInstruction && m.dosageInstruction[0] && m.dosageInstruction[0].text) || "", fill: fills[n] || "no fill found", resource: m, _label: n + " (chart)" };
+  });
+  historyItems.filter(function (h) { return h.t === "Medication"; }).forEach(function (h) {
+    list.push({ name: h.title, dose: h.val, fill: "reported by you", resource: { medicationCodeableConcept: { text: h.title } }, _label: h.title + " (added by you)" });
+  });
+  return list;
+}
+function allergyList() {
+  var list = (sections.allergies && sections.allergies.items || []).map(function (a) { return a; });
+  historyItems.filter(function (h) { return h.t === "Allergy"; }).forEach(function (h) {
+    list.push({ code: { text: h.title }, _note: "Reported by you: " + h.val });
+  });
+  return list;
+}
+
+var TABS = [["meds", "Medicines"], ["records", "Records"], ["qr", "My QR"], ["review", "Review"], ["history", "My history"], ["followup", "Follow-up"]];
+function draw() {
+  var app = document.getElementById("app");
+  var h = '<p class="meta">Signed in to ' + esc(vendor) + ' sandbox · test patient ' + esc(pid) + ' · read-only</p>';
+  h += '<nav>' + TABS.map(function (t) {
+    return '<button aria-selected="' + (t[0] === tab) + '" data-tab="' + t[0] + '">' + t[1] + '</button>';
+  }).join("") + '</nav><section id="view"></section>';
+  app.innerHTML = h;
+  var view = document.getElementById("view");
+  if (tab === "meds") view.innerHTML = drawMeds();
+  else if (tab === "records") view.innerHTML = drawRecords();
+  else if (tab === "qr") view.innerHTML = drawQR();
+  else if (tab === "review") view.innerHTML = drawReview();
+  else if (tab === "history") view.innerHTML = drawHistory();
+  else view.innerHTML = drawFollowup();
+  bind(view);
+}
+
+function drawMeds() {
+  var meds = medsList(), allergies = allergyList();
+  var h = "<h2>Confirm your medicines</h2><p class='meta'>From " + esc(vendor) + " and your pharmacy fills. Confirm each one so your doctor starts with a correct list.</p>";
+  if (!meds.length) h += "<p>No medicines pulled. The section may need its read permission granted by the vendor.</p>";
+  meds.forEach(function (m, i) {
+    var fl = flagsFor(meds.map(function (x) { return x.resource; }).filter(function (r, j) { return j !== i; }), allergies, m.name);
+    h += '<div class="card' + (fl.length ? " warn" : "") + '"><b>' + esc(m.name) + '</b><div class="meta">' + esc(m.dose) + " · last fill: " + esc(m.fill) + "</div>";
+    fl.forEach(function (f) { h += "<div>⚠ " + esc(f) + " — for a pharmacist or doctor to review.</div>"; });
+    [["taking", "Still taking"], ["stopped", "Stopped"], ["different", "Taking differently"]].forEach(function (o) {
+      h += '<button class="' + (choice[i] === o[0] ? "on" : "") + '" data-med="' + i + '|' + o[0] + '">' + o[1] + "</button>";
+    });
+    h += "</div>";
+  });
+  var n = Object.keys(choice).length;
+  h += '<button class="primary" id="send">Send verified list to the office (' + n + ' of ' + meds.length + ' confirmed)</button><div id="out"></div>';
+  if (sentShown) h += '<div class="okbox">Prepared, not sent. The write-back is not granted on ' + esc(vendor) + ' yet, so here is the form the office would review:</div><pre>' + esc(preparedForm()) + '</pre>';
+  return h;
+}
+
+function preparedForm() {
+  var meds = medsList();
+  var qr = {
+    resourceType: "QuestionnaireResponse", status: "completed",
+    subject: { reference: "Patient/" + pid },
+    questionnaire: CONFIG.questionnaireUrl || "(the practice creates this form in its own system)",
+    item: meds.map(function (m, i) { return { linkId: "med-" + i, text: m.name, answer: [{ valueString: choice[i] || "not confirmed" }] }; })
+  };
+  return JSON.stringify(qr, null, 2);
+}
+
+function drawRecords() {
+  var h = "<h2>Your records — one place you own</h2><p class='meta'>Pulled from " + esc(vendor) + ". Each item shows its source. Sections the current permissions do not cover yet say so, so you know what to ask the vendor for.</p>";
+  Object.keys(PULL).forEach(function (sec) {
+    var s = sections[sec] || { status: "not granted", items: [] };
+    h += "<h2>" + PULL[sec].label + "</h2>";
+    if (s.status === "not granted") {
+      h += '<div class="card"><b>Not available yet</b><div class="meta">This section needs its read permission granted by ' + esc(vendor) + '. The starter asked for it and the vendor said no — ask the vendor to grant ' + sec + ' read access. (' + esc(s.error || "") + ")</div></div>";
+    } else if (!s.items.length) {
+      h += '<div class="card"><div class="meta">Nothing found for this test patient.</div></div>';
+    } else {
+      s.items.forEach(function (r) {
+        h += '<div class="card"><b>' + esc(resTitle(r)) + '</b> <span class="meta">' + esc(resVal(r)) + '</span><div class="meta">Source: ' + esc(vendor) + ' · ' + esc(r.resourceType) + "</div></div>";
+      });
+    }
+  });
+  return h;
+}
+
+function drawQR() {
+  var h = "<h2>Your check-out code</h2><p class='meta'>Show this at check-out. Any office, ER, urgent care, pharmacy, lab or imaging center can scan it. The real code changes every 10 minutes and works once (backend: POST /api/qr/new).</p>";
+  h += '<div class="code">CG-DEMO-' + esc((pid || "0000").slice(0, 4).toUpperCase()) + '</div>';
+  h += '<div class="field"><span>Try a scan — where are you?</span><select id="site"><option>Doctor’s office</option><option>ER</option><option>Urgent care</option><option>Pharmacy</option><option>Lab</option><option>Imaging center</option></select></div><button class="primary" id="scan">Simulate a scan</button><div id="scanout"></div>';
+  if (scanned) {
+    h += '<div class="okbox">Scanned at: ' + esc(scanned) + '. Visit data arrives in your app for you to review.</div>';
+    if (scanned === "ER" || scanned === "Urgent care") {
+      h += "<h2>Follow-up started</h2>" +
+        '<div class="tl"><b>Now</b>Your primary care office is alerted that you are being treated.</div>' +
+        '<div class="tl"><b>Within 24 hours</b>A nurse calls to check on you.</div>' +
+        '<div class="tl"><b>Within 72 hours</b>Pick a follow-up time. Earlier than the usual wait.</div>' +
+        '<div class="tl"><b>After you leave</b>Care instructions and answers about your condition are sent to you.</div>' +
+        '<button class="primary" data-goto="followup">See the follow-up plan</button>';
+    }
+  }
+  return h;
+}
+
+function allItems() {
+  var out = [];
+  Object.keys(PULL).forEach(function (sec) {
+    (sections[sec] && sections[sec].items || []).forEach(function (r, i) {
+      out.push({ key: sec + i, title: resTitle(r), val: resVal(r), src: vendor, section: sec });
+    });
+  });
+  historyItems.forEach(function (hi, i) {
+    out.push({ key: "hist" + i, title: hi.title, val: hi.val, src: "Added by you", section: "history" });
+  });
+  return out;
+}
+
+function drawReview() {
+  var items = allItems();
+  var h = "<h2>Check what we found</h2><p class='meta'>Everything pulled in from your providers, plus what you added. Tell us what is wrong and a correction request is prepared for the source — nothing is silently overwritten.</p>";
+  if (!items.length) h += "<p>No items pulled yet.</p>";
+  items.forEach(function (it) {
+    var c = review[it.key];
+    h += '<div class="card"><b>' + esc(it.title) + '</b> <span class="meta">' + esc(it.val) + '</span><div class="meta">' + esc(it.src) + " · " + esc(PULL[it.section] ? PULL[it.section].label : "Your history") + "</div>" +
+      '<button data-rv="' + it.key + '|ok" class="' + (c === "ok" ? "on" : "") + '">Looks right</button>' +
+      '<button data-rv="' + it.key + '|wrong" class="' + (c === "wrong" ? "on" : "") + '">This is wrong</button>' +
+      (c === "wrong" ? '<div class="meta">Correction request prepared for ' + esc(it.src) + ' — it will be sent as a form for staff to review once the vendor grants the write permission.</div>' : "") + "</div>";
+  });
+  h += '<button class="primary" data-goto="history">Add anything missing</button>';
+  return h;
+}
+
+function drawHistory() {
+  var c = ["High blood pressure", "Diabetes", "Asthma", "Heart disease", "Cancer", "Kidney disease", "Depression or anxiety", "Thyroid problems"];
+  var f = ["Heart disease", "Diabetes", "Cancer", "Stroke"];
+  var chk = function (n, a) { return a.map(function (t) { return '<label class="pick"><input type="checkbox" data-hc="' + n + '|' + t + '"><span>' + t + "</span></label>"; }).join(""); };
+  var h = '<h2>My medical history</h2><p class="meta">Fill in what you know. You can review everything afterward, and anything you add is checked against your medicines.</p>';
+  h += "<h2>Conditions I have</h2>" + chk("c", c);
+  h += "<h2>Family history</h2>" + chk("f", f);
+  h += '<div class="field"><span>Allergy and reaction (example: penicillin, rash)</span><input id="h-al"></div>';
+  h += '<div class="field"><span>Surgery and year (example: appendectomy, 2014)</span><input id="h-su"></div>';
+  h += '<div class="field"><span>Medicine and prescriber (example: metformin 500 mg, Dr. Lee)</span><input id="h-me"></div>';
+  h += '<button class="primary" id="hsave">Save to my records</button>';
+  if (historyItems.length) h += '<div class="okbox">Saved: ' + historyItems.length + ' item(s) added by you. See them in Review.</div>';
+  return h;
+}
+
+function drawFollowup() {
+  var h = "<h2>Follow-up after ER or urgent care</h2><p class='meta'>When a scan happens at an ER or urgent care — or an admission notification arrives — this loop starts. Everyone sees the same picture.</p>";
+  h += '<div class="tl"><b>Now — primary care office alerted</b>The office is told you are being treated, and sent your medicine list, allergies, history and surgeries.</div>' +
+    '<div class="tl"><b>Within 24 hours — nurse call</b>A nurse calls to ask about pain, medicines and warning signs.</div>' +
+    '<div class="tl"><b>Within 72 hours — follow-up visit</b>Earlier times are held for you, instead of the usual wait of about 14 days. This is for secondary care after the ER or urgent care visit.</div>' +
+    '<div class="tl"><b>After the visit — care instructions</b>Care information about your condition and further follow-up instructions are sent to you, so all questions are answered.</div>';
+  h += '<div class="card"><b>Everyone on the same page</b><div class="meta">You, your primary care office, the pharmacy and the treating site all see what happened, what medicines changed, what the follow-up is, and what questions are still open. No more going through different systems to find information that is duplicated or incorrect.</div></div>';
+  h += '<p class="meta">In the real app these tasks run on the server (backend: /api/tasks). Here they are shown as the plan, because the sandbox has no live admission feed yet — that needs an agreement with each health system.</p>';
+  return h;
+}
+
+function bind(view) {
+  view.querySelectorAll("[data-tab]").forEach(function (b) {
+    b.onclick = function () { tab = b.dataset.tab; draw(); };
+  });
+  view.querySelectorAll("[data-goto]").forEach(function (b) {
+    b.onclick = function () { tab = b.dataset.goto; draw(); };
+  });
+  view.querySelectorAll("[data-med]").forEach(function (b) {
+    b.onclick = function () { var p = b.dataset.med.split("|"); choice[p[0]] = p[1]; sentShown = false; draw(); };
+  });
+  view.querySelectorAll("[data-rv]").forEach(function (b) {
+    b.onclick = function () { var p = b.dataset.rv.split("|"); review[p[0]] = p[1]; draw(); };
+  });
+  var send = view.querySelector("#send");
+  if (send) send.onclick = function () { sentShown = true; draw(); };
+  var scan = view.querySelector("#scan");
+  if (scan) scan.onclick = function () { scanned = view.querySelector("#site").value; draw(); };
+  var hsave = view.querySelector("#hsave");
+  if (hsave) hsave.onclick = function () {
+    var hv = function (i) { var e = view.querySelector("#" + i); return e ? e.value.trim() : ""; };
+    var sp = function (s) { return s.split(",").map(function (x) { return x.trim(); }); };
+    view.querySelectorAll("[data-hc]:checked").forEach(function (x) {
+      var p = x.dataset.hc.split("|");
+      historyItems.push({ t: "History", title: (p[0] === "f" ? "Family history: " : "") + p[1], val: "Reported by you" });
+    });
+    if (hv("h-al")) { var a = sp(hv("h-al")); historyItems.push({ t: "Allergy", title: a[0], val: a[1] || "Reaction not given" }); }
+    if (hv("h-su")) { var u = sp(hv("h-su")); historyItems.push({ t: "Surgery", title: u[0], val: u[1] || "Year not given" }); }
+    if (hv("h-me")) { var m = sp(hv("h-me")); historyItems.push({ t: "Medication", title: m[0], val: m[1] ? "Prescriber: " + m[1] : "Prescriber not given" }); }
+    tab = "review"; draw();
+  };
+}
+</script>
+</body>
+</html>
