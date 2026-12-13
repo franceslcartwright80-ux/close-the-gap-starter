@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Close the Gap: sandbox starter (v3)</title>
+<title>Close the Gap: sandbox starter (v3.1)</title>
 <!--
 CLOSE THE GAP — SANDBOX STARTER v3 (UNTESTED starter code)
 Owner: Frances L. Cartwright Hendrix, FrancesLou1980 LLC
@@ -25,8 +25,8 @@ portal: "MyChart" data comes through Epic's FHIR interface. There is no MyChart 
 
 HOW TO USE
 1. Host this file at an https address (GitHub Pages is free). That address is the
-   Redirect URI registered with each vendor (Epic: http://localhost:3000/callback
-   for sandbox; athenahealth: http://localhost:3000/callback).
+   Redirect URI registered with each vendor. For the hosted sandbox build use
+   https://franceslcartwright80-ux.github.io/close-the-gap-starter/ exactly.
 2. Open this page, click a Connect button, sign in with the sandbox TEST patient
    each vendor publishes (athenahealth PHR test patient: Practice #80000,
    Patient #14545; Epic publishes test patients).
@@ -62,8 +62,9 @@ label.pick input{width:20px;height:20px;margin-top:2px}
 </head>
 <body>
 <h1>Close the Gap (starter)</h1>
-<div class="demo">Sandbox starter v3 — test patients only. Not connected to any real health
+<div class="demo">Sandbox starter v3.1 — test patients only. Not connected to any real health
 system. Read-only: the write-back is not granted on either vendor yet.</div>
+<p id="connection-status" class="demo" role="status" aria-live="polite" hidden></p>
 <div id="app">
   <p>Connect to a sandbox with a test patient:</p>
   <button id="epic">Connect Epic sandbox</button>
@@ -132,18 +133,57 @@ function flagsFor(meds, allergies, name) {
 }
 
 var vendor = "", client = null, pid = "";
-var sections = {};   // section -> { status: "pulled" | "not granted", items: [] }
+var sections = {};   // section -> { status, items }
 var choice = {};     // medicine index -> taking | stopped | different
 var review = {};     // item key -> ok | wrong
 var historyItems = [];
 var tab = "meds", scanned = "", sentShown = false;
 
+function httpStatus(e) {
+  if (!e) return 0;
+  var value = Number((e.response && e.response.status) || e.status || e.statusCode);
+  return Number.isInteger(value) && value >= 400 && value <= 599 ? value : 0;
+}
+function connectionStatus(message) {
+  var el = document.getElementById("connection-status");
+  el.textContent = message;
+  el.hidden = !message;
+}
+function lockConnect(locked) {
+  ["epic", "athena"].forEach(function (id) {
+    var button = document.getElementById(id);
+    if (button) button.disabled = locked;
+  });
+}
+function callbackAddress() {
+  var path = location.pathname;
+  if (location.origin === "https://franceslcartwright80-ux.github.io" &&
+      path === "/close-the-gap-starter/index.html") path = "/close-the-gap-starter/";
+  return location.origin + path;
+}
+function cleanCallback() {
+  var url = new URL(location.href);
+  ["code", "state", "session_state", "error", "error_description", "error_uri", "iss"].forEach(function (key) {
+    url.searchParams.delete(key);
+  });
+  try { history.replaceState(history.state, "", url.pathname + url.search + url.hash); } catch (_) {}
+}
 function connect(which) {
-  FHIR.oauth2.authorize({
-    iss: CONFIG[which].iss,
-    clientId: CONFIG[which].clientId,
-    scope: SCOPE[which],
-    redirectUri: location.origin + location.pathname
+  var label = which === "epic" ? "Epic" : "athenahealth";
+  connectionStatus("Opening " + label + " sandbox sign-in…");
+  lockConnect(true);
+  return Promise.resolve().then(function () {
+    return FHIR.oauth2.authorize({
+      iss: CONFIG[which].iss,
+      clientId: CONFIG[which].clientId,
+      scope: SCOPE[which],
+      redirectUri: callbackAddress()
+    });
+  }).catch(function (e) {
+    var status = httpStatus(e);
+    connectionStatus("Could not start " + label + " sign-in" + (status ? " (HTTP " + status + ")" : "") +
+      ". No patient records were loaded.");
+    lockConnect(false);
   });
 }
 document.getElementById("epic").onclick = function () { connect("epic"); };
@@ -169,24 +209,54 @@ function resVal(r) {
   return "";
 }
 
-if (location.search.indexOf("code=") > -1) {
-  FHIR.oauth2.ready().then(run).catch(function (e) {
-    document.getElementById("app").innerHTML = "<p>Could not finish sign-in: " + esc(e.message) + "</p>";
-  });
+var callback = new URLSearchParams(location.search);
+if (callback.has("error")) {
+  var reason = callback.get("error");
+  var details = reason === "access_denied"
+    ? "The sandbox denied authorization (access_denied). It may be an app approval, permission, or consent issue."
+    : reason === "server_error"
+      ? "The sandbox reported a server error at authorization."
+      : "The sandbox returned an authorization error.";
+  cleanCallback();
+  connectionStatus(details + " No patient records were loaded.");
+} else if (callback.has("code")) {
+  lockConnect(true);
+  connectionStatus("Finishing sandbox sign-in…");
+  Promise.resolve().then(function () { return FHIR.oauth2.ready(); }).then(function (c) {
+    cleanCallback();
+    if (!c || !c.patient || !c.patient.id) {
+      connectionStatus("Sign-in did not return a test-patient selection. No patient records were loaded.");
+      return;
+    }
+    connectionStatus("");
+    return run(c);
+  }, function (e) {
+    cleanCallback();
+    var status = httpStatus(e);
+    connectionStatus("Could not finish sign-in after returning to Close the Gap" +
+      (status ? " (HTTP " + status + ")" : "") + ". No patient records were loaded.");
+  }).finally(function () { lockConnect(false); });
 }
 
+function recordFailure(status) {
+  if (status === 401 || status === 403) return "The sandbox denied access to this section (HTTP " + status + ").";
+  if (status >= 500) return "The sandbox returned a server error for this section (HTTP " + status + ").";
+  return "This section could not be loaded" + (status ? " (HTTP " + status + ")" : "") + ".";
+}
 function run(c) {
-  client = c; pid = c.patient.id; vendor = c.server.serviceUrl.indexOf("athena") > -1 ? "athenahealth" : "Epic";
+  client = c; pid = c.patient.id;
+  vendor = /athena/i.test(c.server && c.server.serviceUrl || "") ? "athenahealth" : "Epic";
   var jobs = Object.keys(PULL).map(function (sec) {
-    return c.request(PULL[sec].q(pid), { flat: true }).then(function (r) {
-      sections[sec] = { status: "pulled", items: r || [] };
+    return Promise.resolve().then(function () {
+      return c.request(PULL[sec].q(encodeURIComponent(pid)), { flat: true });
+    }).then(function (r) {
+      if (!Array.isArray(r)) throw new Error("Unexpected records response");
+      sections[sec] = { status: "pulled", items: r };
     }).catch(function (e) {
-      // A section the current permissions do not cover fails here. That is
-      // expected until the vendor grants the read scope for it.
-      sections[sec] = { status: "not granted", items: [], error: e.message };
+      sections[sec] = { status: "failed", items: [], httpStatus: httpStatus(e) };
     });
   });
-  Promise.all(jobs).then(function () { draw(); });
+  return Promise.all(jobs).then(draw);
 }
 
 function medsList() {
@@ -230,7 +300,11 @@ function draw() {
 function drawMeds() {
   var meds = medsList(), allergies = allergyList();
   var h = "<h2>Confirm your medicines</h2><p class='meta'>From " + esc(vendor) + " and your pharmacy fills. Confirm each one so your doctor starts with a correct list.</p>";
-  if (!meds.length) h += "<p>No medicines pulled. The section may need its read permission granted by the vendor.</p>";
+  if (sections.medications && sections.medications.status === "failed") {
+    h += "<p>" + esc(recordFailure(sections.medications.httpStatus)) + " The medication list may be incomplete.</p>";
+  } else if (!meds.length) {
+    h += "<p>No medicines were found for this test patient.</p>";
+  }
   meds.forEach(function (m, i) {
     var fl = flagsFor(meds.map(function (x) { return x.resource; }).filter(function (r, j) { return j !== i; }), allergies, m.name);
     h += '<div class="card' + (fl.length ? " warn" : "") + '"><b>' + esc(m.name) + '</b><div class="meta">' + esc(m.dose) + " · last fill: " + esc(m.fill) + "</div>";
@@ -258,12 +332,12 @@ function preparedForm() {
 }
 
 function drawRecords() {
-  var h = "<h2>Your records — one place you own</h2><p class='meta'>Pulled from " + esc(vendor) + ". Each item shows its source. Sections the current permissions do not cover yet say so, so you know what to ask the vendor for.</p>";
+  var h = "<h2>Your records — one place you own</h2><p class='meta'>Pulled from " + esc(vendor) + ". Each item shows its source. A section that could not load is marked separately from a section with no records.</p>";
   Object.keys(PULL).forEach(function (sec) {
-    var s = sections[sec] || { status: "not granted", items: [] };
+    var s = sections[sec] || { status: "failed", items: [] };
     h += "<h2>" + PULL[sec].label + "</h2>";
-    if (s.status === "not granted") {
-      h += '<div class="card"><b>Not available yet</b><div class="meta">This section needs its read permission granted by ' + esc(vendor) + '. The starter asked for it and the vendor said no — ask the vendor to grant ' + sec + ' read access. (' + esc(s.error || "") + ")</div></div>";
+    if (s.status === "failed") {
+      h += '<div class="card"><b>Not loaded</b><div class="meta">' + esc(recordFailure(s.httpStatus)) + '</div></div>';
     } else if (!s.items.length) {
       h += '<div class="card"><div class="meta">Nothing found for this test patient.</div></div>';
     } else {
