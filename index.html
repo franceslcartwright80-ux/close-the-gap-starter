@@ -89,8 +89,16 @@ var CONFIG = {
 // MedicationDispense, QuestionnaireResponse. More read scopes (allergies,
 // conditions, labs, imaging, notes) must be requested from each vendor before
 // those sections can pull.
+var EPIC_VARIANTS = {
+  a: "launch/patient openid fhirUser patient/Patient.read patient/MedicationRequest.read patient/MedicationDispense.read",
+  b: "launch/patient openid fhirUser patient/Patient.read",
+  c: "openid fhirUser patient/Patient.read patient/MedicationRequest.read",
+  d: "launch/patient openid fhirUser patient/Patient.rs patient/MedicationRequest.rs patient/MedicationDispense.rs",
+  e: "launch/patient patient/Patient.read"
+};
+var epicVariant = (new URLSearchParams(location.search).get("variant") || "a").toLowerCase();
 var SCOPE = {
-  epic: "launch/patient openid fhirUser patient/Patient.read patient/MedicationRequest.read patient/MedicationDispense.read",
+  epic: EPIC_VARIANTS[epicVariant] || EPIC_VARIANTS.a,
   athena: "launch/patient openid fhirUser patient/Patient.read patient/MedicationRequest.read patient/MedicationDispense.read"
 };
 // One query per section of the app. The starter tries them all and reports
